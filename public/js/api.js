@@ -276,29 +276,99 @@ export async function fetchFreeArtwork(title, year) {
   return null;
 }
 
-// TMDB helper: tries direct browser TMDB API first (TMDB supports CORS natively), falls back to /api/tmdb
+// Check if deployment has a server-side TMDB_API_KEY env var configured
+export async function checkServerCapabilities() {
+  try {
+    const res = await fetch('/api/health');
+    if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+      return await res.json();
+    }
+  } catch {
+    // Ignore
+  }
+  return { ok: false, serverTmdbEnabled: false };
+}
+
+// Free global movie search (no API key needed!) via /api/search -> Apple iTunes global catalog
+export async function searchFreeGlobalMovies(query) {
+  const q = String(query || '').trim();
+  if (q.length < 2) return [];
+  let raw = [];
+  try {
+    const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+    if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+      const data = await res.json();
+      raw = data.results || [];
+    }
+  } catch {
+    // Fallback direct iTunes fetch
+    try {
+      const iq = new URLSearchParams({ media: 'movie', entity: 'movie', limit: '16', term: q });
+      const res = await fetch(`https://itunes.apple.com/search?${iq.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        raw = (data.results || []).map((item) => ({
+          title: item.trackName || '',
+          year: (item.releaseDate || '').slice(0, 4) ? Number(item.releaseDate.slice(0, 4)) : null,
+          director: item.artistName || '',
+          runtime: item.trackTimeMillis ? Math.round(item.trackTimeMillis / 60000) : null,
+          genres: item.primaryGenreName ? [item.primaryGenreName] : [],
+          overview: item.longDescription || item.shortDescription || '',
+          posterUrl: item.artworkUrl100 ? item.artworkUrl100.replace(/\d+x\d+bb\./, '600x900bb.') : '',
+          backdropUrl: item.artworkUrl100 ? item.artworkUrl100.replace(/\d+x\d+bb\./, '1200x1200bb.') : '',
+        }));
+      }
+    } catch {
+      raw = [];
+    }
+  }
+
+  return raw
+    .filter((m) => m.title)
+    .map((m) => ({
+      id: slugifyFilmId(m.title, m.year),
+      tmdbId: null,
+      title: m.title,
+      year: m.year,
+      director: m.director || 'Cinema Catalog',
+      runtime: m.runtime || null,
+      avgRating: null,
+      genres: m.genres || [],
+      overview: m.overview || '',
+      posterUrl: m.posterUrl || '',
+      backdropUrl: m.backdropUrl || '',
+      palette: ['#ff8000', '#40bcf4', '#0b0d14'],
+      providers: { stream: [], rent: ['appletv'], buy: ['appletv'] },
+      source: 'global',
+    }));
+}
+
+// TMDB helper: uses user's key directly (or server TMDB_API_KEY env var via /api/tmdb)
 async function tmdbFetch(path, params, apiKey) {
   const key = String(apiKey || '').trim();
-  const forward = { ...(params || {}) };
-  const headers = { Accept: 'application/json' };
-  if (key.length > 45) headers.Authorization = `Bearer ${key}`;
-  else forward.api_key = key;
+  if (key) {
+    const forward = { ...(params || {}) };
+    const headers = { Accept: 'application/json' };
+    if (key.length > 45) headers.Authorization = `Bearer ${key}`;
+    else forward.api_key = key;
 
-  const qs = new URLSearchParams(forward).toString();
-  const directUrl = `https://api.themoviedb.org/3${path}${qs ? `?${qs}` : ''}`;
-
-  try {
-    const res = await fetch(directUrl, { headers });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.status_message || `TMDB error (${res.status})`);
-    return data;
-  } catch {
-    const pqs = new URLSearchParams({ path, ...(params || {}) });
-    const res = await fetch(`/api/tmdb?${pqs.toString()}`, { headers: { 'X-TMDB-Key': key } });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `TMDB error (${res.status})`);
-    return data;
+    const qs = new URLSearchParams(forward).toString();
+    const directUrl = `https://api.themoviedb.org/3${path}${qs ? `?${qs}` : ''}`;
+    try {
+      const res = await fetch(directUrl, { headers });
+      const data = await res.json();
+      if (res.ok) return data;
+    } catch {
+      // Fall through to proxy
+    }
   }
+
+  const pqs = new URLSearchParams({ path, ...(params || {}) });
+  const headers = key ? { 'X-TMDB-Key': key } : {};
+  const res = await fetch(`/api/tmdb?${pqs.toString()}`, { headers });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `TMDB error (${res.status})`);
+  return data;
 }
 
 export async function searchTmdbMovies(query, apiKey) {

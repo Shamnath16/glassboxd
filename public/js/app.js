@@ -11,12 +11,14 @@ import {
   saveState,
 } from './storage.js';
 import {
+  checkServerCapabilities,
   fetchFreeArtwork,
   fetchLetterboxdRss,
   fetchTmdbArtworkGallery,
   fetchTmdbWatchProviders,
   importLetterboxdZip,
   parseCsvText,
+  searchFreeGlobalMovies,
   searchTmdbMovies,
   slugifyFilmId,
 } from './api.js';
@@ -48,6 +50,7 @@ const ctx = {
   state: loadState(),
   customMedia: {},
   tempSearchFilms: {},
+  serverTmdbEnabled: false,
   ui: {
     tab: 'home',
     heroIndex: 0,
@@ -94,27 +97,8 @@ function showToast(message, tone = 'green') {
 }
 
 // ============================================================================
-// LIQUID GLASS SPECULAR TRACKING & MORPHING DOCK LENS
+// MORPHING DOCK LENS (Zero pointermove layout thrash — 120fps)
 // ============================================================================
-let lastSpecularTime = 0;
-window.addEventListener(
-  'pointermove',
-  (e) => {
-    const now = performance.now();
-    if (now - lastSpecularTime < 28) return;
-    lastSpecularTime = now;
-
-    const target = e.target.closest?.('.liquid-glass, .liquid-glass-chrome');
-    if (!target) return;
-    const rect = target.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
-    const y = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100;
-    target.style.setProperty('--mx', `${x.toFixed(1)}%`);
-    target.style.setProperty('--my', `${y.toFixed(1)}%`);
-  },
-  { passive: true }
-);
-
 function positionDockLens(animateStretch = false) {
   const activeBtn = dockTabs.find((b) => b.dataset.tab === ctx.ui.tab) || dockTabs[0];
   if (!activeBtn || !dockLens) return;
@@ -122,7 +106,7 @@ function positionDockLens(animateStretch = false) {
   const w = activeBtn.offsetWidth;
   if (animateStretch) {
     dockLens.classList.add('stretching');
-    setTimeout(() => dockLens.classList.remove('stretching'), 240);
+    setTimeout(() => dockLens.classList.remove('stretching'), 180);
   }
   dockLens.style.width = `${w}px`;
   dockLens.style.transform = `translate3d(${x}px, 0, 0)`;
@@ -254,9 +238,10 @@ async function openFilmSheet(filmId, { showPosterStudio = false } = {}) {
   openSheet(renderFilmDetailSheet(ctx, film, sheetState));
   bindStarScrubber();
 
-  // If user configured a TMDB key and film has a tmdbId, fetch live Watch Providers & Posters!
+  // If user configured a TMDB key (or server TMDB_API_KEY env var) and film has a tmdbId, fetch live Watch Providers & Posters
   const apiKey = ctx.state.settings.tmdbKey?.trim();
-  if (apiKey && film.tmdbId) {
+  const canUseTmdb = Boolean(apiKey || ctx.serverTmdbEnabled);
+  if (canUseTmdb && film.tmdbId) {
     fetchTmdbWatchProviders(film.tmdbId, ctx.state.settings.region, apiKey)
       .then((providers) => {
         if (ctx.ui.activeSheet?.type === 'film' && ctx.ui.activeSheet.filmId === filmId) {
@@ -273,7 +258,7 @@ async function openFilmSheet(filmId, { showPosterStudio = false } = {}) {
 }
 
 function loadTmdbGalleryForActiveSheet(film, apiKey) {
-  if (!apiKey || !film?.tmdbId) return;
+  if ((!apiKey && !ctx.serverTmdbEnabled) || !film?.tmdbId) return;
   fetchTmdbArtworkGallery(film.tmdbId, apiKey)
     .then((gallery) => {
       if (ctx.ui.activeSheet?.type === 'film' && ctx.ui.activeSheet.filmId === film.id) {
@@ -367,17 +352,19 @@ function bindSearchInput(mode) {
       mount.innerHTML = doc.getElementById('search-results-mount')?.innerHTML || '';
     }
 
-    // Live TMDB search if API key is configured
-    const apiKey = ctx.state.settings.tmdbKey?.trim();
-    if (apiKey && q.length >= 2) {
+    // Always run global movie search (TMDB if key/env set, else free global iTunes cinema search — zero key needed!)
+    if (q.length >= 2) {
       clearTimeout(searchDebounce);
+      const apiKey = ctx.state.settings.tmdbKey?.trim();
+      const useTmdb = Boolean(apiKey || ctx.serverTmdbEnabled);
       searchDebounce = setTimeout(async () => {
         try {
-          const remote = await searchTmdbMovies(q, apiKey);
+          const remote = useTmdb
+            ? await searchTmdbMovies(q, apiKey)
+            : await searchFreeGlobalMovies(q);
           remote.forEach((m) => {
             ctx.tempSearchFilms[m.id] = m;
           });
-          // Merge local + remote without duplicates
           const seen = new Set(localMatches.map((x) => x.id));
           const merged = [...localMatches, ...remote.filter((r) => !seen.has(r.id))];
           const curMount = document.getElementById('search-results-mount');
@@ -389,7 +376,7 @@ function bindSearchInput(mode) {
         } catch {
           // Keep local results silently
         }
-      }, 320);
+      }, 190);
     }
   });
 }
@@ -980,25 +967,35 @@ document.getElementById('sync-quick-btn')?.addEventListener('click', () => syncL
 document.getElementById('dock-search-orb')?.addEventListener('click', () => openSearchSheet('browse'));
 
 // ============================================================================
-// BACKGROUND OFFICIAL POSTER ENRICHMENT (FREE ITUNES API — NO KEY NEEDED)
+// BACKGROUND OFFICIAL POSTER ENRICHMENT (IN-PLACE IMAGE PATCH, ZERO RE-RENDER)
 // ============================================================================
 async function enrichOfficialPosters() {
   if (!ctx.state.settings.autoArtwork) return;
   const targets = STARTER_FILMS.filter((f) => !ctx.state.artworkCache[f.id]?.posterUrl);
   if (!targets.length) return;
 
+  const batchSize = 5;
   let updated = false;
-  for (const film of targets) {
-    const art = await fetchFreeArtwork(film.title, film.year);
-    if (art?.posterUrl) {
-      ctx.state.artworkCache[film.id] = art;
-      updated = true;
-    }
+  for (let i = 0; i < targets.length; i += batchSize) {
+    const batch = targets.slice(i, i + batchSize);
+    await Promise.allSettled(
+      batch.map(async (film) => {
+        const art = await fetchFreeArtwork(film.title, film.year);
+        if (art?.posterUrl) {
+          ctx.state.artworkCache[film.id] = art;
+          updated = true;
+          // Patch matching poster <img> elements in-place without rebuilding DOM
+          const uf = ctx.state.userFilms[film.id];
+          if (!ctx.customMedia[`poster:${film.id}`] && !uf?.customPoster) {
+            document.querySelectorAll(`img[data-poster-img="${film.id}"]`).forEach((img) => {
+              img.src = art.posterUrl;
+            });
+          }
+        }
+      })
+    );
   }
-  if (updated) {
-    persist();
-    renderApp();
-  }
+  if (updated) persist();
 }
 
 // ============================================================================
@@ -1009,15 +1006,12 @@ async function boot() {
   renderApp();
   requestAnimationFrame(() => positionDockLens(false));
 
-  // Auto-advance hero softly every 9 seconds when on Home & no sheet is open
-  setInterval(() => {
-    if (ctx.ui.tab === 'home' && !ctx.ui.activeSheet) {
-      ctx.ui.heroIndex = (ctx.ui.heroIndex + 1) % 4;
-      renderApp();
-    }
-  }, 9000);
+  // Detect if server has TMDB_API_KEY env var configured
+  checkServerCapabilities().then((caps) => {
+    ctx.serverTmdbEnabled = Boolean(caps.serverTmdbEnabled);
+  });
 
-  // Enrich starter catalog with real official posters in background when online
+  // Enrich starter catalog with real official posters in parallel (in-place DOM patch, no full re-render!)
   enrichOfficialPosters();
 
   // Register PWA Service Worker

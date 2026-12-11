@@ -4,6 +4,7 @@ import csv
 import html
 import io
 import json
+import os
 import re
 import urllib.error
 import urllib.parse
@@ -266,18 +267,66 @@ def lookup_itunes_artwork(title: str, year: str = "") -> tuple[int, dict]:
         return 200, {"found": False, "note": str(e)}
 
 
+def search_itunes_movies(query_str: str, limit: int = 16) -> tuple[int, dict]:
+    term = str(query_str or "").strip()
+    if len(term) < 2:
+        return 200, {"results": []}
+
+    params = urllib.parse.urlencode({
+        "media": "movie",
+        "entity": "movie",
+        "limit": str(min(max(limit, 1), 25)),
+        "term": term,
+    })
+    url = f"https://itunes.apple.com/search?{params}"
+    try:
+        _, body, _ = fetch_url(url, timeout=8)
+        payload = json.loads(body.decode("utf-8"))
+        movies = []
+        seen = set()
+        for item in payload.get("results") or []:
+            title = (item.get("trackName") or "").strip()
+            if not title:
+                continue
+            rel = (item.get("releaseDate") or "")[:4]
+            year = int(rel) if rel.isdigit() else None
+            dedup = f"{title.lower()}::{year}"
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            art = item.get("artworkUrl100") or ""
+            runtime_ms = item.get("trackTimeMillis") or 0
+            runtime = round(runtime_ms / 60000) if runtime_ms else None
+            genre = (item.get("primaryGenreName") or "").strip()
+            movies.append({
+                "title": title,
+                "year": year,
+                "director": (item.get("artistName") or "").strip(),
+                "runtime": runtime,
+                "genres": [genre] if genre else [],
+                "overview": (item.get("longDescription") or item.get("shortDescription") or "").strip(),
+                "posterUrl": re.sub(r"\d+x\d+bb\.", "600x900bb.", art) if art else "",
+                "backdropUrl": re.sub(r"\d+x\d+bb\.", "1200x1200bb.", art) if art else "",
+                "appleUrl": item.get("trackViewUrl") or "",
+            })
+        return 200, {"results": movies}
+    except Exception as e:
+        return 200, {"results": [], "note": str(e)}
+
+
 def proxy_tmdb(tmdb_path: str, params: dict, api_key: str) -> tuple[int, dict]:
     if not tmdb_path.startswith("/") or ".." in tmdb_path or "://" in tmdb_path:
         return 400, {"error": "Invalid TMDB path"}
-    if not api_key:
+    resolved_key = str(api_key or "").strip() or os.environ.get("TMDB_API_KEY", "").strip()
+    if not resolved_key:
         return 400, {"error": "Missing TMDB API key"}
 
     forward = dict(params)
     headers = {"Accept": "application/json"}
-    if len(api_key) > 45:
-        headers["Authorization"] = f"Bearer {api_key}"
+    if len(resolved_key) > 45:
+        headers["Authorization"] = f"Bearer {resolved_key}"
     else:
-        forward["api_key"] = api_key
+        forward["api_key"] = resolved_key
 
     query_str = urllib.parse.urlencode(forward)
     url = f"https://api.themoviedb.org/3{tmdb_path}" + (f"?{query_str}" if query_str else "")

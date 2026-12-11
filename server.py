@@ -252,7 +252,15 @@ class GlassboxdHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
-            return json_response(self, 200, {"ok": True, "app": "Glassboxd", "version": "1.0.0"})
+            return json_response(self, 200, {
+                "ok": True,
+                "app": "Glassboxd",
+                "version": "1.1.0",
+                "serverTmdbEnabled": bool(os.environ.get("TMDB_API_KEY", "").strip()),
+            })
+
+        if parsed.path == "/api/search":
+            return self.handle_search(parsed)
 
         if parsed.path == "/api/letterboxd-rss":
             return self.handle_letterboxd_rss(parsed)
@@ -338,6 +346,46 @@ class GlassboxdHandler(SimpleHTTPRequestHandler):
             return json_response(self, 200, data)
         except Exception as e:
             return json_response(self, 200, {"found": False, "note": str(e)})
+
+    def handle_search(self, parsed):
+        qs = urllib.parse.parse_qs(parsed.query)
+        term = (qs.get("q") or [""])[0].strip()
+        if len(term) < 2:
+            return json_response(self, 200, {"results": []})
+        query = urllib.parse.urlencode({"media": "movie", "entity": "movie", "limit": "16", "term": term})
+        url = f"https://itunes.apple.com/search?{query}"
+        try:
+            _, body, _ = fetch_url(url, timeout=8)
+            payload = json.loads(body.decode("utf-8"))
+            movies = []
+            seen = set()
+            for item in payload.get("results") or []:
+                title = (item.get("trackName") or "").strip()
+                if not title:
+                    continue
+                rel = (item.get("releaseDate") or "")[:4]
+                year = int(rel) if rel.isdigit() else None
+                key = f"{title.lower()}::{year}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                art = item.get("artworkUrl100") or ""
+                runtime_ms = item.get("trackTimeMillis") or 0
+                genre = (item.get("primaryGenreName") or "").strip()
+                movies.append({
+                    "title": title,
+                    "year": year,
+                    "director": (item.get("artistName") or "").strip(),
+                    "runtime": round(runtime_ms / 60000) if runtime_ms else None,
+                    "genres": [genre] if genre else [],
+                    "overview": (item.get("longDescription") or item.get("shortDescription") or "").strip(),
+                    "posterUrl": re.sub(r"\d+x\d+bb\.", "600x900bb.", art) if art else "",
+                    "backdropUrl": re.sub(r"\d+x\d+bb\.", "1200x1200bb.", art) if art else "",
+                    "appleUrl": item.get("trackViewUrl") or "",
+                })
+            return json_response(self, 200, {"results": movies})
+        except Exception as e:
+            return json_response(self, 200, {"results": [], "note": str(e)})
 
     def handle_tmdb(self, parsed):
         qs = urllib.parse.parse_qs(parsed.query)

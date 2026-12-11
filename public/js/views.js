@@ -86,7 +86,7 @@ export function renderPosterCard(ctx, film, { compact = false } = {}) {
   return `
     <article class="poster-card" data-open-film="${esc(film.id)}">
       <div class="poster-frame">
-        <img src="${esc(poster)}" alt="${esc(film.title)}" loading="lazy" onerror="this.onerror=null;this.src='${fallbackPoster}'" />
+        <img data-poster-img="${esc(film.id)}" src="${esc(poster)}" alt="${esc(film.title)}" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='${fallbackPoster}'" />
         <div class="poster-badges-top">
           ${isCustom ? `<span class="poster-chip custom">✦ Custom</span>` : `<span></span>`}
           ${matches.length ? `<span class="poster-chip stream-match">Stream</span>` : ''}
@@ -1021,14 +1021,14 @@ export function renderLogSheet(ctx, film) {
 // UNIVERSAL SEARCH SHEET (LOCAL + LIVE TMDB)
 // ============================================================================
 export function renderSearchSheet(ctx, query = '', results = [], mode = 'browse', loading = false) {
-  const hasTmdb = Boolean(ctx.state.settings.tmdbKey);
+  const hasTmdb = Boolean(ctx.state.settings.tmdbKey || ctx.serverTmdbEnabled);
 
   return `
     <div style="padding:8px 20px 28px">
       <div class="section-header" style="margin-bottom:12px">
         <div>
-          <h2 style="font-size:22px;font-weight:800;letter-spacing:-0.025em">${mode === 'log' ? 'Choose Film to Log' : 'Search Cinema'}</h2>
-          <p class="section-subtitle">${hasTmdb ? 'Searching your library + live TMDB catalog' : 'Searching local library • Add a free TMDB key in Account for all films'}</p>
+          <h2 style="font-size:22px;font-weight:800;letter-spacing:-0.025em">${mode === 'log' ? 'Choose Film to Log' : 'Search Any Film'}</h2>
+          <p class="section-subtitle">${hasTmdb ? 'Instant library + live TMDB global search' : 'Instant global cinema search (no API key required)'}</p>
         </div>
         <button class="glass-orb" data-close-sheet="1" style="width:36px;height:36px">✕</button>
       </div>

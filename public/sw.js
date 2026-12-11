@@ -1,4 +1,4 @@
-const CACHE_NAME = 'glassboxd-v1';
+const CACHE_NAME = 'glassboxd-v2';
 const ASSETS = [
   '/',
   '/index.html',
